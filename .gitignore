@@ -67,6 +67,8 @@ obj/
 py-compile
 scripts/build-w32.sh.*
 scripts/build-w64.sh.*
+security/poc_vuln03
+security/poc_vuln03_nocanary
 security/poc_vuln06
 security/poc_vuln06_nocanary
 src/hamlibdatetime.h
