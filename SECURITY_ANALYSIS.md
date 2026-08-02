@@ -14,6 +14,56 @@ Threat model considered:
 
 ---
 
+## 0. Relationship to the published upstream advisories
+
+Two advisories are published against Hamlib/Hamlib, both reported by N0NB and
+both audited against commit `2ba3c40` (2026-05-19), which predates this tree:
+
+- **GHSA-gpcq-c37x-pr46** (2026-06-07) — `send_raw` stack OOB write plus
+  uninitialized memory disclosure.
+- **GHSA-f72v-7gmh-m9mj** (2026-06-12) — three bundled findings:
+  `read_string_generic()` overflow, `rigctld` auth bypass, weak password
+  handling.
+
+Both advisories still list "Patched versions: None," but the underlying defects
+are largely repaired in this tree. Verified directly against the code and
+history:
+
+| Advisory finding | Status at `e08e397` | Evidence |
+| --- | --- | --- |
+| `send_raw` OOB write `buf[buf_len + 1]` | **Fixed** — now `buf[buf_len - 1]`, plus a `val < buf_len - 1` bounds check | `a3a7f00` (2026-06-06) |
+| `rig_send_raw` uninit disclosure via `memcpy(reply, buf, reply_len - 1)` | **Fixed** — now `memcpy(reply, buf, nbytes)` | `587f7bb` (2026-06-06) |
+| `read_string_generic()` `rxmax = (rxmax - 1) * 5` expansion | **Fixed** — expansion deleted | `55366e1` (2026-06-12) |
+| Auth bypass via process-global `is_passwordOK` | **Fixed** — state moved into per-connection `struct handle_data` | `55366e1` |
+| Weak password: `strcmp()` timing oracle | **Fixed** — replaced with a padded constant-time loop | `11dbace` (2026-06-04) |
+| Weak password: unsalted MD5, secret printed to stdout and written to disk | **Still present** | see finding 4 |
+
+The important detail is in the auth-bypass fix. That commit rewrote the
+conditional at `tests/rigctl_parse.c:1827` as:
+
+```diff
+-    if (use_password && !is_passwordOK && (cmd_entry->arg1 != NULL) && !preCmd)
++    if (use_password && !(connection ? connection->is_passwordOK : 0) && (cmd_entry->arg1 != NULL) && !preCmd)
+```
+
+It corrected the shared-state half of the expression and carried the
+`(cmd_entry->arg1 != NULL)` clause across verbatim. That clause is an
+independent bypass with a different root cause — it exempts commands by
+*arity* rather than by privilege — and it is what finding 1 below describes.
+The advisory's remediation does not address it, and `halt` remains reachable
+without authentication on current HEAD.
+
+Findings 1 and 4 therefore overlap the advisories' subject matter while
+describing live gaps. Findings 2, 3, and 5 through 8 do not appear in either
+advisory. Finding 3 is a distinct uninitialized-memory bug from the one in
+GHSA-gpcq-c37x-pr46: that advisory concerns `rig_send_raw()`'s 200-byte reply
+buffer, whereas finding 3 concerns `cmd_name[33]` in the `\command` parse path.
+The 2026-07-27 parser-hardening commit `c0adbb2` ("bound command parser
+inputs") touched neither `cmd_name` nor `pcmd`, and finding 3 reproduces under
+Valgrind on this tree.
+
+---
+
 ## 1. Authentication bypass in `rigctld` — Confirmed
 
 **Severity: High** · `tests/rigctl_parse.c:1827` · CWE-306
@@ -67,6 +117,9 @@ than inferred from the presence of an argument label. The existing `preCmd`
 allowlist (`chk_vfo`, `VFO`, `Password`) already demonstrates the right shape —
 the `arg1 != NULL` clause should simply be dropped so that everything not on
 that allowlist requires authentication.
+
+Note that this clause survived the fix for GHSA-f72v-7gmh-m9mj, which corrected
+the shared-`is_passwordOK` bypass in the same expression. See section 0.
 
 ## 2. Stack buffer overflow in the SmartSDR driver — Confirmed
 
@@ -187,7 +240,10 @@ password. The generated secret is effectively decorative, which is likely to
 mislead operators about the strength of what is actually protecting the daemon.
 
 The comparison loop itself is fine — it is genuinely constant-time over the
-digest and correctly NUL-terminates its `padded` copy.
+digest and correctly NUL-terminates its `padded` copy. That was the one part of
+GHSA-f72v-7gmh-m9mj's weak-password finding that has been remediated
+(`11dbace`); the unsalted-MD5 derivation, the `printf` of the secret at startup,
+and its persistence to disk all remain as that advisory described them.
 
 ## 5. `rotctld` and `ampctld` have no authentication
 
